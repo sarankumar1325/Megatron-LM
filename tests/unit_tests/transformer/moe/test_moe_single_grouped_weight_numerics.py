@@ -49,6 +49,24 @@ except ImportError:
     _NO_NVFP4_REASON = "Transformer Engine NVFP4 support is unavailable"
 
 
+def _destroy_leftover_process_groups():
+    """Destroy every process group except the default one.
+
+    parallel_state.destroy_model_parallel() only drops its references to the NCCL groups (see
+    #6897), so each model-parallel lifetime in a shared pytest process leaves its communicators
+    behind. On GB200 the GPU memory they keep (outside the PyTorch allocator) eventually makes a
+    later collective fail with "Invalid access of peer GPU memory over nvlink". Every rank
+    destroys the groups in the same order. Remove once #7029 lands.
+    """
+    if not torch.distributed.is_initialized():
+        return
+    default_group = torch.distributed.distributed_c10d._get_default_group()
+    torch.cuda.synchronize()
+    for group in list(torch.distributed.distributed_c10d._world.pg_map):
+        if group is not default_group:
+            torch.distributed.destroy_process_group(group)
+
+
 _SEED = 1234
 _BLACKWELL_AVAILABLE = torch.cuda.is_available() and get_device_arch_version() >= 10
 try:
@@ -119,6 +137,7 @@ class TestMoESingleGroupedWeightNumerics:
     def teardown_method(self, method):
         try:
             self._cleanup()
+            _destroy_leftover_process_groups()
         finally:
             if self._old_single_param_env is None:
                 os.environ.pop("NVTE_GROUPED_LINEAR_SINGLE_PARAM", None)
